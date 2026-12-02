@@ -7,7 +7,10 @@ In your project folder in Terminal, run:
 
 ```bash
 python3 -m venv .venv
+```
 
 ### 2. Activate it:
 
+```bash
 source .venv/bin/activate
+```
