@@ -4,14 +4,6 @@ import panel as pn
 import hvplot.pandas
 
 
-from visualizations import (
-    create_earthquake_map,
-    create_scatter_plot,
-    create_monthly_heatmap,
-    create_magnitude_boxplot,
-    create_top_locations
-)
-
 from pathlib import Path
 
 pn.extension()
@@ -269,9 +261,9 @@ template = pn.template.FastListTemplate(
         ),
 
         "## Magnitude Distribution",
-        boxplot,
+        boxplot
 
-         pn.bind(create_top_locations, data=filtered_data)
+         
     ],
 
     accent_base_color="#2563eb",
