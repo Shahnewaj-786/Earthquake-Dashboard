@@ -1,3 +1,58 @@
+
+# Global Earthquake Explorer
+
+## Project Description
+
+An interactive data visualization dashboard
+for exploring global earthquake activity
+between 2020 and 2025.
+
+## Dataset Source
+
+United States Geological Survey (USGS)
+
+https://earthquake.usgs.gov/
+
+## Technologies
+
+- Python
+- Pandas
+- NumPy
+- Panel
+- HoloViews
+- hvPlot
+- GeoViews
+- Datashader
+
+## Main Features
+
+- Interactive earthquake map
+- Magnitude and depth filters
+- Year selection
+- Monthly activity heatmap
+- Magnitude vs depth scatter plot
+- Earthquake statistics
+
+## Installation
+
+pip install -r requirements.txt
+
+## Run the Dashboard
+
+panel serve dashboard/app.py --show
+
+## Analytical Questions
+
+1. Where do earthquakes occur most frequently?
+2. Which regions experience stronger earthquakes?
+3. Is there a relationship between magnitude and depth?
+4. How does seismic activity change over time?
+5. Which months have the highest earthquake activity?
+
+
+
+
+
 # How to Run This project on local machine
 
 ## Python Virtual Environment Setup

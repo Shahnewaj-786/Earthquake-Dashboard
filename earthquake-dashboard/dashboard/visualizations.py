@@ -69,7 +69,22 @@ def create_magnitude_boxplot(df):
         title="Magnitude Distribution by Depth"
     )
 
+def create_top_locations(data):
 
+    locations = (
+        data.groupby("place")
+        .size()
+        .reset_index(name="count")
+        .nlargest(10, "count")
+    )
+
+    return locations.hvplot.bar(
+        x="place",
+        y="count",
+        rot=45,
+        height=400,
+        title="Top 10 Earthquake Locations"
+    )
 
 
 

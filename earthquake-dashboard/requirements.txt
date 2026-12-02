@@ -1,0 +1,11 @@
+pandas
+numpy
+requests
+panel
+holoviews
+hvplot
+geoviews
+datashader
+jupyterlab
+matplotlib
+seaborn

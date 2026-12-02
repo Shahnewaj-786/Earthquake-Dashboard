@@ -3,7 +3,6 @@ import pandas as pd
 import panel as pn
 import hvplot.pandas
 
-
 from pathlib import Path
 
 pn.extension()
@@ -85,11 +84,7 @@ def filter_data(year, magnitude, depth):
 
 def create_statistics(year, magnitude, depth):
 
-    data = filter_data(
-        year,
-        magnitude,
-        depth
-    )
+    data = filter_data(year, magnitude, depth)
 
     if data.empty:
         return pn.pane.Markdown(
@@ -208,6 +203,37 @@ def create_boxplot(year, magnitude, depth):
 
 
 # ----------------------------
+# NEW: Top 10 earthquake locations
+# ----------------------------
+
+def create_top_locations(year, magnitude, depth):
+
+    data = filter_data(year, magnitude, depth)
+
+    if data.empty:
+        return pn.pane.Markdown("No matching events.")
+
+    locations = (
+        data.groupby("place")
+        .size()
+        .reset_index(name="count")
+        .nlargest(10, "count")
+        .sort_values("count", ascending=True)
+    )
+
+    return locations.hvplot.bar(
+        x="place",
+        y="count",
+        rot=45,
+        height=400,
+        width=850,
+        title="Top 10 Earthquake Locations",
+        xlabel="Earthquake Location",
+        ylabel="Number of Earthquakes"
+    )
+
+
+# ----------------------------
 # Link all widgets to plots
 # ----------------------------
 
@@ -226,6 +252,8 @@ scatter_plot = pn.bind(create_scatter, **controls)
 heatmap = pn.bind(create_heatmap, **controls)
 
 boxplot = pn.bind(create_boxplot, **controls)
+
+top_locations = pn.bind(create_top_locations, **controls)
 
 
 # ----------------------------
@@ -261,9 +289,10 @@ template = pn.template.FastListTemplate(
         ),
 
         "## Magnitude Distribution",
-        boxplot
+        boxplot,
 
-         
+        "## Top 10 Earthquake Locations",
+        top_locations
     ],
 
     accent_base_color="#2563eb",
@@ -271,11 +300,3 @@ template = pn.template.FastListTemplate(
 )
 
 template.servable()
-
-
-
-"""
-The important concept here is pn.bind().  
-It connects our dashboard filters to visualizations. When the user changes a filter, the relevant plots and statistics are recalculated.
-
-"""
