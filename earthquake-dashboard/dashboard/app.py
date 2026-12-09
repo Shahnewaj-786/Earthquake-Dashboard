@@ -6,6 +6,7 @@ import param
 import hvplot.pandas  # noqa: F401  (adds .hvplot to DataFrames)
 import holoviews as hv
 import xyzservices.providers as xyz
+from bokeh.palettes import Turbo256
 
 from pathlib import Path
 
@@ -30,6 +31,43 @@ MONTH_TICKS = [
     (5, "May"), (6, "Jun"), (7, "Jul"), (8, "Aug"),
     (9, "Sep"), (10, "Oct"), (11, "Nov"), (12, "Dec"),
 ]
+
+# ----------------------------
+# Light / dark theme
+# ----------------------------
+
+# The moon/sun switch in the header reloads the page with ?theme=dark
+# (or ?theme=default). We read that here and pick matching colours.
+_theme_arg = pn.state.session_args.get("theme", [b""])[0]
+_theme_arg = _theme_arg.decode() if isinstance(_theme_arg, bytes) else str(_theme_arg)
+IS_DARK = _theme_arg.strip("'\"") == "dark"
+
+THEMES = {
+    "light": dict(
+        page_bg="#f1f5f9", card_bg="#ffffff", border="#e2e8f0",
+        text="#0f172a", muted="#64748b",
+        shadow="0 1px 3px rgba(15, 23, 42, 0.08)",
+        heat_cmap="Blues", heat_low_text="#0f172a", heat_high_text="white",
+        legend_dot="#3b0f70", dot_outline="white",
+        tiles_variant="Canvas/World_Light_Gray_Base",
+        map_cmap=list(Turbo256),
+    ),
+    "dark": dict(
+        # same greys Panel's dark chart theme uses (#181818 / #212121),
+        # so cards and charts blend into one surface
+        page_bg="#181818", card_bg="#212121", border="#2e2e2e",
+        text="#e5e5e5", muted="#a3a3a3",
+        shadow="0 1px 3px rgba(0, 0, 0, 0.5)",
+        # dark navy -> bright blue, so empty months don't glow white
+        heat_cmap=["#172554", "#1d4ed8", "#60a5fa", "#dbeafe"],
+        heat_low_text="#e5e5e5", heat_high_text="#0f172a",
+        legend_dot="#60a5fa", dot_outline="#181818",
+        tiles_variant="Canvas/World_Dark_Gray_Base",
+        # skip the darkest purples, they disappear on a dark map
+        map_cmap=list(Turbo256[40:]),
+    ),
+}
+T = THEMES["dark" if IS_DARK else "light"]
 
 # Shared look for every chart
 PLOT_OPTS = dict(
@@ -144,7 +182,7 @@ def empty_message(height):
     return pn.pane.Markdown(
         "No earthquakes match these filters.",
         height=height,
-        styles={"color": "#64748b", "padding": "20px"},
+        styles={"color": T["muted"], "padding": "20px"},
     )
 
 # ----------------------------
@@ -267,13 +305,14 @@ def create_map(year, magnitude, depth):
         x="longitude",
         y="latitude",
         geo=True,
-        tiles=xyz.Esri.WorldGrayCanvas,  # free light-grey basemap, no API key
+        # free Esri basemap (no API key): light grey or dark grey
+        tiles=xyz.Esri.WorldGrayCanvas(variant=T["tiles_variant"]),
         color="depth",
         size="dot_area",
         alpha=0.65,
-        line_color="white",
+        line_color=T["dot_outline"],
         line_width=0.4,
-        cmap="Turbo",
+        cmap=T["map_cmap"],
         clabel="Depth (km)",
         hover_cols=["place", "time", "mag", "depth", "magnitude_category"],
         height=520,
@@ -329,7 +368,7 @@ def create_top_locations(year, magnitude, depth):
         invert_axes=True,
         text_align="left",
         text_font_size="10pt",
-        text_color="#0f172a",
+        text_color=T["text"],
     )
 
     return (bars * labels).opts(
@@ -386,7 +425,9 @@ def create_heatmap(year, magnitude, depth):
 
     # White text on dark cells, dark text on light cells
     threshold = monthly["count"].min() + 0.6 * (monthly["count"].max() - monthly["count"].min())
-    monthly["text_color"] = np.where(monthly["count"] > threshold, "white", "#0f172a")
+    monthly["text_color"] = np.where(
+        monthly["count"] > threshold, T["heat_high_text"], T["heat_low_text"]
+    )
 
     # Short label inside each cell, e.g. 2,345 -> "2.3k"
     monthly["label"] = (monthly["count"] / 1000).map("{:.1f}k".format)
@@ -397,9 +438,9 @@ def create_heatmap(year, magnitude, depth):
     heatmap = hv.HeatMap(
         monthly, kdims=["month_name", "year"], vdims="count"
     ).redim.values(month_name=month_order, year=year_order).opts(
-        cmap="Blues",
+        cmap=T["heat_cmap"],
         colorbar=False,
-        line_color="white",
+        line_color=T["card_bg"],
         line_width=2,
         tools=["hover"],
         xlabel="",
@@ -440,7 +481,13 @@ def create_boxplot(year, magnitude, depth):
         xlabel="Depth category",
         ylabel="Magnitude",
         **PLOT_OPTS,
-    ).opts(box_alpha=0.85, outlier_alpha=0.15)
+    ).opts(
+        box_alpha=0.85,
+        outlier_alpha=0.15,
+        box_line_color=T["text"],
+        whisker_color=T["text"],
+        outlier_color=T["muted"],
+    )
 
 # ----------------------------
 # Link all widgets to plots
@@ -479,8 +526,20 @@ def card(title, subtitle, content):
 # Page styling
 # ----------------------------
 
-CSS = """
-#main { background: #f1f5f9; }
+# Colour variables change with the theme; the rules below only use them.
+CSS_VARS = f"""
+:root {{
+    --page-bg: {T["page_bg"]};
+    --card-bg: {T["card_bg"]};
+    --border: {T["border"]};
+    --text: {T["text"]};
+    --muted: {T["muted"]};
+    --shadow: {T["shadow"]};
+}}
+"""
+
+CSS = CSS_VARS + """
+#main, .main { background: var(--page-bg) !important; }
 .main .card-margin, .main { padding: 8px !important; }
 
 .kpi-row {
@@ -490,41 +549,45 @@ CSS = """
     margin: 6px;
 }
 .kpi {
-    background: white;
+    background: var(--card-bg);
+    border: 1px solid var(--border);
     border-radius: 10px;
     padding: 12px 16px;
-    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+    box-shadow: var(--shadow);
 }
 .kpi-label {
     font-size: 12px; text-transform: uppercase;
-    letter-spacing: .04em; color: #64748b; font-weight: 600;
+    letter-spacing: .04em; color: var(--muted); font-weight: 600;
 }
 .kpi-value {
-    font-size: 26px; font-weight: 700; color: #0f172a;
+    font-size: 26px; font-weight: 700; color: var(--text);
     margin: 2px 0;
 }
 .kpi-note {
-    font-size: 12px; color: #64748b;
+    font-size: 12px; color: var(--muted);
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 
 .dash-card {
-    background: white;
+    background: var(--card-bg);
+    border: 1px solid var(--border);
     border-radius: 10px;
     padding: 12px 14px 8px 14px;
-    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+    box-shadow: var(--shadow);
 }
-.card-title { font-size: 15px; font-weight: 700; color: #0f172a; }
-.card-sub { font-size: 12px; color: #64748b; }
+.card-title { font-size: 15px; font-weight: 700; color: var(--text); }
+.card-sub { font-size: 12px; color: var(--muted); }
 
-.sidebar-note { font-size: 13px; color: #475569; line-height: 1.5; }
+.sidebar-note { font-size: 13px; color: var(--muted); line-height: 1.5; }
 
 @media (max-width: 1100px) {
     .kpi-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 """
 
+# raw_css is stored per browser session, so light and dark users never mix
 pn.config.raw_css.append(CSS)
+
 
 
 # Small legend that explains dot size = magnitude
@@ -532,11 +595,11 @@ def _dot(px, label):
     return (
         f'<span style="display:inline-flex;align-items:center;gap:4px;margin-right:12px;">'
         f'<span style="width:{px}px;height:{px}px;border-radius:50%;'
-        f'background:#3b0f70;opacity:.75;display:inline-block;"></span>{label}</span>'
+        f'background:{T["legend_dot"]};opacity:.8;display:inline-block;"></span>{label}</span>'
     )
 
 MAG_LEGEND = (
-    '<div style="margin-top:6px;font-size:12px;color:#334155;">'
+    '<div style="margin-top:6px;font-size:12px;color:var(--text);">'
     '<b style="margin-right:8px;">Dot size = magnitude:</b>'
     + _dot(4, "M3") + _dot(6, "M5") + _dot(10, "M7") + _dot(18, "M8+")
     + "</div>"
