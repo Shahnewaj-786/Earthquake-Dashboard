@@ -5,6 +5,7 @@ import panel as pn
 import param
 import html
 import json
+import re
 import hvplot.pandas  # noqa: F401  (adds .hvplot to DataFrames)
 import holoviews as hv
 import xyzservices.providers as xyz
@@ -97,6 +98,46 @@ df["depth_category"] = pd.Categorical(
     ordered=True,
 )
 
+# ----------------------------
+# Location search index
+# ----------------------------
+
+# USGS describes each earthquake's place like
+#   "31 km SSW of Ashkasham, Afghanistan"  or  "south of the Fiji Islands".
+# The part after the last comma is the country / region and the part after
+# " of " is the nearest town. These names become the search suggestions.
+
+# USGS uses short codes for some US states and Mexico
+REGION_CODES = {
+    "AK": "Alaska", "CA": "California", "HI": "Hawaii", "ID": "Idaho",
+    "KS": "Kansas", "MT": "Montana", "MX": "Mexico", "NM": "New Mexico",
+    "NV": "Nevada", "OK": "Oklahoma", "OR": "Oregon", "TN": "Tennessee",
+    "TX": "Texas", "UT": "Utah", "WA": "Washington",
+}
+
+_place = df["place"].fillna("").astype(str)
+_region = _place.str.rsplit(",", n=1).str[-1].str.strip()
+_town = _place.str.extract(r" of (.+?),")[0].str.strip()
+
+# Full region name for every earthquake ("CA" -> "California")
+df["region"] = _region.replace(REGION_CODES)
+
+# Lower-case text that a search is matched against
+df["search_text"] = (_place + " | " + df["region"]).str.lower()
+
+# Suggestions are ordered by number of earthquakes, so typing "Japan"
+# suggests "Japan" first and smaller places like "eastern Sea of Japan" later.
+_name_counts = (
+    pd.concat([df["region"], _town])
+    .dropna()
+    .value_counts()
+)
+LOCATION_OPTIONS = [
+    name for name in _name_counts.index
+    # skip USGS names of single famous events, e.g. "Japan Earthquake"
+    if "earthquake" not in name.lower() and not name[:1].isdigit()
+]
+
 MAG_MIN = float(df["mag"].min())
 MAG_MAX = float(df["mag"].max())
 DEPTH_MAX = float(np.ceil(df["depth"].max() / 5) * 5)
@@ -120,6 +161,7 @@ class FilterState(param.Parameterized):
     depth = param.Range(
         default=(0, DEPTH_MAX), bounds=(0, DEPTH_MAX)
     )
+    search = param.String(default="")   # country / region / town name
 
 
 state = FilterState()
@@ -142,6 +184,29 @@ depth_filter = pn.widgets.RangeSlider.from_param(
     bar_color=ACCENT,
 )
 
+search_input = pn.widgets.AutocompleteInput.from_param(
+    state.param.search,
+    name="",
+    options=LOCATION_OPTIONS,
+    placeholder="Search a country, region or town, e.g. Japan, Chile, Anchorage",
+    case_sensitive=False,
+    search_strategy="includes",   # "pan" also suggests "Japan"
+    min_characters=2,
+    restrict=False,               # any text can be searched
+    width=420,
+    sizing_mode="fixed",
+)
+
+clear_search_button = pn.widgets.Button(
+    name="Clear",
+    icon="x",
+    button_type="primary",
+    button_style="outline",
+    width=90,
+    sizing_mode="fixed",
+)
+clear_search_button.on_click(lambda event: setattr(state, "search", ""))
+
 reset_button = pn.widgets.Button(
     name="Reset filters",
     button_type="primary",
@@ -156,6 +221,7 @@ def reset_filters(event):
         year="All",
         magnitude=(MAG_MIN, MAG_MAX),
         depth=(0, DEPTH_MAX),
+        search="",
     )
 
 
@@ -181,12 +247,66 @@ def filter_data(year, magnitude, depth):
     return filtered
 
 
-def empty_message(height):
-    return pn.pane.Markdown(
-        "No earthquakes match these filters.",
+# ----------------------------
+# "No data" state
+# ----------------------------
+
+# Shown inside a chart card when nothing matches. It keeps the card's
+# height (so the page doesn't jump), explains why it is empty, and offers
+# a button that fixes it.
+
+EMPTY_ICON = """
+<svg width="44" height="44" viewBox="0 0 24 24" fill="none"
+     stroke="currentColor" stroke-width="1.6" stroke-linecap="round"
+     stroke-linejoin="round" aria-hidden="true">
+  <circle cx="11" cy="11" r="7"></circle>
+  <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+  <line x1="8.5" y1="11" x2="13.5" y2="11"></line>
+</svg>
+"""
+
+
+def empty_state(height, title="No earthquakes match these filters",
+                message="Try widening the magnitude or depth range, "
+                        "or choose another year.",
+                actions=("reset",)):
+    buttons = []
+    if "clear_search" in actions:
+        b = pn.widgets.Button(name="Clear search", icon="x",
+                              button_type="primary", width=140,
+                              sizing_mode="fixed")
+        b.on_click(lambda event: setattr(state, "search", ""))
+        buttons.append(b)
+    if "reset" in actions:
+        b = pn.widgets.Button(name="Reset filters", icon="refresh",
+                              button_type="primary", button_style="outline",
+                              width=140, sizing_mode="fixed")
+        b.on_click(reset_filters)
+        buttons.append(b)
+
+    return pn.Column(
+        pn.layout.VSpacer(),
+        pn.pane.HTML(
+            f"""
+            <div class="empty-state">
+              <div class="empty-icon">{EMPTY_ICON}</div>
+              <div class="empty-title">{title}</div>
+              <div class="empty-text">{message}</div>
+            </div>
+            """,
+            sizing_mode="stretch_width",
+        ),
+        pn.Row(pn.HSpacer(), *buttons, pn.HSpacer()),
+        pn.layout.VSpacer(),
         height=height,
-        styles={"color": T["muted"], "padding": "20px"},
+        sizing_mode="stretch_width",
+        css_classes=["empty-box"],
+        margin=(4, 0),
     )
+
+
+def empty_message(height):
+    return empty_state(height)
 
 # ----------------------------
 # KPI cards
@@ -202,36 +322,51 @@ def kpi_card(label, value, note, color):
     """
 
 
-def create_statistics(year, magnitude, depth):
+def create_statistics(year, magnitude, depth, search=""):
 
-    data = filter_data(year, magnitude, depth)
+    # Follows the location search of the map
+    data = searched_data(year, magnitude, depth, search)
+    place = html.escape(search.strip())
 
     if data.empty:
+        grey = "#94a3b8"
+        note = f"No results for {place}" if place else "No matching events"
+        cards = [
+            kpi_card("Total earthquakes", "0", note, grey),
+            kpi_card("Average magnitude", "–", "No data", grey),
+            kpi_card("Strongest event", "–", "No data", grey),
+            kpi_card("Strong (M5+)", "–", "No data", grey),
+            kpi_card("Average depth", "–", "No data", grey),
+        ]
         return pn.pane.HTML(
-            '<div class="kpi-row">'
-            + kpi_card("Total earthquakes", "0", "No matching events", "#94a3b8")
-            + "</div>"
+            '<div class="kpi-row empty">' + "".join(cards) + "</div>",
+            margin=0,
         )
 
     strongest = data.loc[data["mag"].idxmax()]
     strong_count = int((data["mag"] >= 5).sum())
     shallow_share = (data["depth"] < 70).mean() * 100
 
+    # While a place is searched, the first card says which place it is
+    total_note = f"in {place}" if place else "Magnitude 2.5 and above"
+    strongest_place = html.escape(str(strongest["place"]))
+
     cards = [
-        kpi_card("Total earthquakes", f"{len(data):,}",
-                 "Magnitude 2.5 and above", ACCENT),
+        kpi_card("Total earthquakes", f"{len(data):,}", total_note, ACCENT),
         kpi_card("Average magnitude", f"{data['mag'].mean():.2f}",
                  f"Median {data['mag'].median():.2f}", "#0ea5e9"),
         kpi_card("Strongest event", f"M {strongest['mag']:.1f}",
-                 str(strongest["place"])[:38], "#ef4444"),
+                 f'<span title="{strongest_place}">{strongest_place}</span>',
+                 "#ef4444"),
         kpi_card("Strong (M5+)", f"{strong_count:,}",
                  f"{strong_count / len(data) * 100:.1f}% of events", "#f97316"),
         kpi_card("Average depth", f"{data['depth'].mean():.0f} km",
                  f"{shallow_share:.0f}% are shallow (&lt;70 km)", "#8b5cf6"),
     ]
 
+    css = "kpi-row searched" if place else "kpi-row"
     return pn.pane.HTML(
-        '<div class="kpi-row">' + "".join(cards) + "</div>",
+        f'<div class="{css}">' + "".join(cards) + "</div>",
         margin=0,
     )
 
@@ -251,7 +386,7 @@ for (const r of renderers) {
     const g = r.glyph;
     if (g.type === "Circle") {
         // box plot outliers are circles: scale their on-screen radius
-        if (g._base_radius === undefined) { g._base_radius = g.radius.value; }
+        if (g._base_radius === undefined) { g._base_radius = g.radius.value / start_zoom; }
         g.radius = {value: g._base_radius * zoom, units: "screen"};
         continue;
     }
@@ -261,7 +396,9 @@ for (const r of renderers) {
         // one size per dot (map: size depends on magnitude)
         const data = r.data_source.data;
         const key = "_base_" + field;
-        if (data[key] === undefined) { data[key] = Float64Array.from(data[field]); }
+        if (data[key] === undefined) {
+            data[key] = Float64Array.from(data[field], v => v / start_zoom);
+        }
         const base = data[key];
         const sizes = new Float64Array(base.length);
         for (let i = 0; i < base.length; i++) { sizes[i] = base[i] * zoom; }
@@ -270,7 +407,8 @@ for (const r of renderers) {
     } else {
         // the same size for every dot (scatter plot, box plot outliers)
         if (g._base_size === undefined) {
-            g._base_size = (typeof spec === "number") ? spec : (spec ? spec.value : null);
+            const v = (typeof spec === "number") ? spec : (spec ? spec.value : null);
+            g._base_size = (v == null) ? null : v / start_zoom;
         }
         if (g._base_size == null) { continue; }
         g.size = {value: g._base_size * zoom};
@@ -279,13 +417,25 @@ for (const r of renderers) {
 """
 
 
-def make_zoom_hook(axis="x", zoom_dimensions="both", max_zoom=40):
+# Default map view: the whole world from 60°S to 78°N. The polar areas have
+# almost no earthquakes and would only waste space. This view is set on
+# every redraw, so "Clear" and "Reset filters" always come back to it.
+DEFAULT_MAP_VIEW = dict(xlim=(-180, 180), ylim=(-60, 78))
+
+# Size of the whole world in Web Mercator metres (the map's units)
+WORLD_X = (-20037508.34, 20037508.34)
+WORLD_Y = (-19971868.88, 19971868.88)   # about 85°S .. 85°N
+
+
+def make_zoom_hook(axis="x", zoom_dimensions="both", max_zoom=40, world_map=False):
     """Return a HoloViews hook that makes the chart's dots grow on zoom.
 
     axis            -- which axis is watched to measure the zoom level
     zoom_dimensions -- "both", or "height" to zoom only up/down
                        (used for the box plot so category labels stay)
     max_zoom        -- how many times you can zoom in at most
+    world_map       -- True for the map: zoom limits are the whole world, so
+                       after a location search you can still zoom out
     """
 
     def hook(plot, element):
@@ -305,11 +455,22 @@ def make_zoom_hook(axis="x", zoom_dimensions="both", max_zoom=40):
 
         # Zoom limits: you can't zoom out past the data or pan away from it,
         # and you can't zoom in so far that the chart becomes empty.
-        for r in (fig.x_range, fig.y_range):
-            if isinstance(r, Range1d) and r.start is not None and r.end is not None:
-                lo, hi = sorted((r.start, r.end))
+        if world_map:
+            for r, (lo, hi) in ((fig.x_range, WORLD_X), (fig.y_range, WORLD_Y)):
                 r.bounds = (lo, hi)
                 r.min_interval = (hi - lo) / max_zoom
+            full_span = WORLD_X[1] - WORLD_X[0]
+        else:
+            for r in (fig.x_range, fig.y_range):
+                if isinstance(r, Range1d) and r.start is not None and r.end is not None:
+                    lo, hi = sorted((r.start, r.end))
+                    r.bounds = (lo, hi)
+                    r.min_interval = (hi - lo) / max_zoom
+            full_span = abs(rng.end - rng.start)
+
+        # If the chart already starts zoomed in (after a search),
+        # start with bigger dots too.
+        start_zoom = min(4.0, max(1.0, (full_span / abs(rng.end - rng.start)) ** 0.45))
 
         dots = [
             r for r in fig.renderers
@@ -326,11 +487,31 @@ def make_zoom_hook(axis="x", zoom_dimensions="both", max_zoom=40):
                 r.glyph.radius_units = "screen"
                 r.glyph.radius = 2
 
+        if start_zoom > 1:
+            for r in dots:
+                if type(r.glyph).__name__ == "Circle":
+                    r.glyph.radius = r.glyph.radius * start_zoom
+                    continue
+                spec = r.glyph.size
+                field = (
+                    spec if isinstance(spec, str)
+                    else spec.get("field") if isinstance(spec, dict)
+                    else getattr(spec, "field", None)
+                )
+                if field and field in r.data_source.data:
+                    r.data_source.data[field] = (
+                        np.asarray(r.data_source.data[field]) * start_zoom
+                    )
+                elif isinstance(spec, (int, float)):
+                    r.glyph.size = spec * start_zoom
+
         rng.tags = [*rng.tags, "zoom-dots"]   # attach only once
         rng.js_on_change(
             "end",
             CustomJS(
-                args=dict(renderers=dots, full_span=abs(rng.end - rng.start)),
+                args=dict(
+                    renderers=dots, full_span=full_span, start_zoom=start_zoom
+                ),
                 code=ZOOM_JS,
             ),
         )
@@ -342,12 +523,130 @@ def make_zoom_hook(axis="x", zoom_dimensions="both", max_zoom=40):
 # Geographic map
 # ----------------------------
 
-def create_map(year, magnitude, depth):
+# ----------------------------
+# Location search helpers
+# ----------------------------
+
+def search_mask(data, search):
+    """True for earthquakes whose place matches the searched name.
+
+    Whole words only, so "India" does not match "Indiana".
+    """
+    pattern = r"\b" + re.escape(search.strip().lower()) + r"\b"
+    return data["search_text"].str.contains(pattern, regex=True)
+
+
+def search_extent(data):
+    """Longitude / latitude box around the found earthquakes (with padding)."""
+    lon = data["longitude"]
+    lat = data["latitude"]
+
+    # Places like Alaska or Fiji cross the 180° line. Then use the side
+    # of the line where most of the earthquakes are.
+    if lon.max() - lon.min() > 180:
+        west = lon < 0
+        keep = west if west.sum() >= (~west).sum() else ~west
+        lon, lat = lon[keep], lat[keep]
+
+    pad_x = max(2.0, (lon.max() - lon.min()) * 0.15)
+    pad_y = max(2.0, (lat.max() - lat.min()) * 0.15)
+    xlim = (max(-180, lon.min() - pad_x), min(180, lon.max() + pad_x))
+    ylim = (max(-80, lat.min() - pad_y), min(84, lat.max() + pad_y))
+    return xlim, ylim
+
+
+def search_info(year, magnitude, depth, search):
+    """One line under the search box that explains the result."""
+    if not search.strip():
+        return pn.pane.HTML(
+            '<div class="search-info">Tip: type a name and pick a suggestion '
+            "— the map zooms to that place.</div>",
+            margin=(8, 10),
+        )
+
+    data = filter_data(year, magnitude, depth)
+    found = data[search_mask(data, search)]
+    name = html.escape(search.strip())
+
+    if found.empty:
+        if search_mask(df, search).any():
+            # the place exists, the filters are hiding it
+            return pn.pane.HTML(
+                f'<div class="search-info none hidden"><span class="warn-dot">!</span>'
+                f"<b>{name}</b> has no earthquakes with these filters</div>",
+                margin=(8, 10),
+            )
+        return pn.pane.HTML(
+            f'<div class="search-info none"><span class="warn-dot">!</span>'
+            f"No results for <b>{name}</b></div>",
+            margin=(8, 10),
+        )
+
+    top = found.loc[found["mag"].idxmax()]
+    return pn.pane.HTML(
+        f'<div class="search-info found"><b>{len(found):,}</b> earthquakes '
+        f"found for <b>{name}</b> · strongest <b>M {top['mag']:.1f}</b> "
+        f"({html.escape(str(top['place']))}, {top['time']:%d %b %Y})</div>",
+        margin=(8, 10),
+    )
+
+
+def no_search_results(height, search):
+    """Empty state for a search that found nothing (used by every chart)."""
+    name = html.escape(search.strip())
+    if search_mask(df, search).any():
+        # the place exists, but the filters hide its earthquakes
+        return empty_state(
+            height,
+            title=f"No earthquakes in <b>{name}</b> with these filters",
+            message="This place has earthquakes in the data, but none "
+                    "match the current year, magnitude or depth. "
+                    "Reset the filters to see them.",
+            actions=("reset", "clear_search"),
+        )
+    return empty_state(
+        height,
+        title=f"No results for “{name}”",
+        message="Check the spelling, or try a country or region name "
+                "such as <b>Japan</b>, <b>Chile</b> or <b>Alaska</b>. "
+                "Only places named in the USGS data can be found.",
+        actions=("clear_search",),
+    )
+
+
+@pn.cache(max_items=20)
+def searched_data(year, magnitude, depth, search):
+    """Filtered data, limited to the searched place when there is a search.
+
+    Cached, so the map and the three analysis charts share one search.
+    """
+    data = filter_data(year, magnitude, depth)
+    if search.strip() and not data.empty:
+        data = data[search_mask(data, search)]
+    return data
+
+
+def place_title(search):
+    """Small title on the analysis charts while a place is searched."""
+    return f"Showing: {search.strip()}" if search.strip() else ""
+
+
+def create_map(year, magnitude, depth, search=""):
 
     data = filter_data(year, magnitude, depth)
 
     if data.empty:
-        return empty_message(520)
+        return empty_state(520)
+
+    # Location search: keep only the matching earthquakes and zoom to them
+    zoom_to = dict(DEFAULT_MAP_VIEW)
+    if search.strip():
+        found = data[search_mask(data, search)]
+        if found.empty:
+            return no_search_results(520, search)
+        data = found
+        xlim, ylim = search_extent(data)
+        zoom_to = dict(xlim=xlim, ylim=ylim)
 
     # Dot size in pixels grows with magnitude:
     # At full-world view: M2.5 ~ 3.5 px, M5 ~ 5 px, M6 ~ 7 px, M7 ~ 10.5 px, M8.8 ~ 19.5 px
@@ -372,15 +671,21 @@ def create_map(year, magnitude, depth):
         line_color=T["dot_outline"],
         line_width=0.4,
         cmap=T["map_cmap"],
+        clim=(0, DEPTH_MAX),   # same colour = same depth, also after a search
         clabel="Depth (km)",
         hover_cols=["place", "time", "mag", "depth", "magnitude_category"],
         height=520,
         xaxis=None,
         yaxis=None,
+        **zoom_to,
         **PLOT_OPTS,
     ).opts(
-        hv.opts.Points(hooks=[make_zoom_hook("x", max_zoom=150)]),
-    ).opts(data_aspect=None, aspect=None)
+        hv.opts.Points(hooks=[make_zoom_hook("x", max_zoom=150, world_map=True)]),
+    ).opts(
+        data_aspect=None,
+        aspect=None,
+        framewise=True,   # recalculate the view on every update
+    )
 
 # ----------------------------
 # Top 10 earthquake locations (horizontal bars)
@@ -442,12 +747,15 @@ def create_top_locations(year, magnitude, depth):
 # Scatter plot
 # ----------------------------
 
-def create_scatter(year, magnitude, depth):
+def create_scatter(year, magnitude, depth, search=""):
 
-    data = filter_data(year, magnitude, depth)
-
-    if data.empty:
+    if filter_data(year, magnitude, depth).empty:
         return empty_message(340)
+
+    # Follows the location search of the map
+    data = searched_data(year, magnitude, depth, search)
+    if data.empty:
+        return no_search_results(340, search)
 
     return data.hvplot.scatter(
         x="depth",
@@ -464,6 +772,7 @@ def create_scatter(year, magnitude, depth):
         **PLOT_OPTS,
     ).opts(
         legend_opts={"title": None, "background_fill_alpha": 0.7},
+        title=place_title(search),
         hooks=[make_zoom_hook("x")],   # dots grow when zooming in
     )
 
@@ -471,12 +780,15 @@ def create_scatter(year, magnitude, depth):
 # Monthly heatmap
 # ----------------------------
 
-def create_heatmap(year, magnitude, depth):
+def create_heatmap(year, magnitude, depth, search=""):
 
-    data = filter_data(year, magnitude, depth)
-
-    if data.empty:
+    if filter_data(year, magnitude, depth).empty:
         return empty_message(340)
+
+    # Follows the location search of the map
+    data = searched_data(year, magnitude, depth, search)
+    if data.empty:
+        return no_search_results(340, search)
 
     monthly = (
         data.groupby(["year", "month"])
@@ -494,8 +806,10 @@ def create_heatmap(year, magnitude, depth):
         monthly["count"] > threshold, T["heat_high_text"], T["heat_low_text"]
     )
 
-    # Short label inside each cell, e.g. 2,345 -> "2.3k"
-    monthly["label"] = (monthly["count"] / 1000).map("{:.1f}k".format)
+    # Short label inside each cell: 2,345 -> "2.3k", but 87 stays "87"
+    monthly["label"] = monthly["count"].map(
+        lambda c: f"{c / 1000:.1f}k" if c >= 1000 else str(c)
+    )
 
     month_order = [name for _, name in MONTH_TICKS]
     year_order = sorted(monthly["year"].unique(), reverse=True)
@@ -526,18 +840,22 @@ def create_heatmap(year, magnitude, depth):
     return (heatmap * labels).opts(
         height=340, responsive=True, fontscale=1.0, toolbar="above",
         shared_axes=False,
+        title=place_title(search),
     )
 
 # ----------------------------
 # Magnitude distribution
 # ----------------------------
 
-def create_boxplot(year, magnitude, depth):
+def create_boxplot(year, magnitude, depth, search=""):
 
-    data = filter_data(year, magnitude, depth)
-
-    if data.empty:
+    if filter_data(year, magnitude, depth).empty:
         return empty_message(340)
+
+    # Follows the location search of the map
+    data = searched_data(year, magnitude, depth, search)
+    if data.empty:
+        return no_search_results(340, search)
 
     return data.hvplot.box(
         y="mag",
@@ -558,6 +876,7 @@ def create_boxplot(year, magnitude, depth):
         # zoom only up/down so the category names stay visible,
         # and outlier dots grow when zooming in
         hooks=[make_zoom_hook("y", zoom_dimensions="height")],
+        title=place_title(search),
     )
 
 # ----------------------------
@@ -570,12 +889,13 @@ controls = {
     "depth": state.param.depth,
 }
 
-statistics = pn.bind(create_statistics, **controls)
-earthquake_map = pn.bind(create_map, **controls)
+statistics = pn.bind(create_statistics, **controls, search=state.param.search)
+earthquake_map = pn.bind(create_map, **controls, search=state.param.search)
+search_result = pn.bind(search_info, **controls, search=state.param.search)
 top_locations = pn.bind(create_top_locations, **controls)
-scatter_plot = pn.bind(create_scatter, **controls)
-heatmap = pn.bind(create_heatmap, **controls)
-boxplot = pn.bind(create_boxplot, **controls)
+scatter_plot = pn.bind(create_scatter, **controls, search=state.param.search)
+heatmap = pn.bind(create_heatmap, **controls, search=state.param.search)
+boxplot = pn.bind(create_boxplot, **controls, search=state.param.search)
 
 # ----------------------------
 # Card helper: white box with a title and subtitle
@@ -650,6 +970,47 @@ CSS = CSS_VARS + """
 .card-sub { font-size: 12px; color: var(--muted); }
 
 .sidebar-note { font-size: 13px; color: var(--muted); line-height: 1.5; }
+
+.search-info { font-size: 13px; color: var(--muted); line-height: 1.4; }
+.search-info.found { color: var(--text); }
+.search-info.found b { color: #2563eb; }
+.search-info.none {
+    display: inline-flex; align-items: center; gap: 8px;
+    color: #b91c1c; background: rgba(239, 68, 68, 0.10);
+    border: 1px solid rgba(239, 68, 68, 0.35);
+    padding: 5px 12px; border-radius: 999px;
+}
+.search-info.none.hidden {
+    color: #b45309; background: rgba(245, 158, 11, 0.12);
+    border-color: rgba(245, 158, 11, 0.45);
+}
+.search-info.none.hidden .warn-dot { background: #f59e0b; }
+.warn-dot {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 16px; height: 16px; border-radius: 50%;
+    background: #ef4444; color: white; font-size: 11px; font-weight: 700;
+}
+
+/* Empty state inside a chart card */
+.empty-box {
+    border: 1.5px dashed var(--border);
+    border-radius: 10px;
+    background: var(--page-bg);
+}
+.empty-state { text-align: center; padding: 0 24px 6px 24px; }
+.empty-icon {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 76px; height: 76px; border-radius: 50%;
+    color: #2563eb; background: rgba(37, 99, 235, 0.10);
+    margin-bottom: 12px;
+}
+.empty-title { font-size: 17px; font-weight: 700; color: var(--text); margin-bottom: 6px; }
+.empty-text {
+    font-size: 13px; color: var(--muted); line-height: 1.5;
+    max-width: 440px; margin: 0 auto;
+}
+.kpi-row.empty .kpi-value { color: var(--muted); }
+.kpi-row.searched .kpi:first-child .kpi-note { color: #2563eb; font-weight: 600; }
 
 
 @media (max-width: 1100px) {
@@ -775,7 +1136,11 @@ main = pn.Column(
     card("Global Earthquake Map",
          "Colour = depth · scroll to zoom (dots grow as you zoom in) · hover a dot for details"
          + MAG_LEGEND,
-         earthquake_map),
+         pn.Column(
+             pn.Row(search_input, clear_search_button, search_result,
+                    margin=(4, 0, 6, 0)),
+             earthquake_map,
+         )),
 
     # Row 2: three analysis charts side by side
     pn.Row(
