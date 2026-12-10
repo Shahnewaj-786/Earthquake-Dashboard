@@ -3,6 +3,8 @@ import numpy as np
 import pandas as pd
 import panel as pn
 import param
+import html
+import json
 import hvplot.pandas  # noqa: F401  (adds .hvplot to DataFrames)
 import holoviews as hv
 import xyzservices.providers as xyz
@@ -72,6 +74,7 @@ T = THEMES["dark" if IS_DARK else "light"]
 # Shared look for every chart
 PLOT_OPTS = dict(
     responsive=True,
+    shared_axes=False,   # zooming one chart must not zoom the others
     fontscale=1.05,
     toolbar="above",
 )
@@ -238,45 +241,101 @@ def create_statistics(year, magnitude, depth):
 
 # Normally dots keep the same pixel size at every zoom level, so they
 # look like dust when you zoom in. This small JavaScript callback runs
-# in the browser: each time the map is zoomed it makes the dots bigger
+# in the browser: each time a chart is zoomed it makes the dots bigger
 # (up to 4x) and returns them to normal when you zoom back out.
+# It is used by the map, the scatter plot and the box plot outliers.
 ZOOM_JS = """
-const glyph = renderer.glyph;
-const field = glyph.size && glyph.size.field;
-if (!field) { return; }
-const data = source.data;
-if (data._base_size === undefined) {
-    data._base_size = Float64Array.from(data[field]);
+const span = Math.abs(cb_obj.end - cb_obj.start);
+const zoom = Math.min(4, Math.max(1, Math.pow(full_span / span, 0.45)));
+for (const r of renderers) {
+    const g = r.glyph;
+    if (g.type === "Circle") {
+        // box plot outliers are circles: scale their on-screen radius
+        if (g._base_radius === undefined) { g._base_radius = g.radius.value; }
+        g.radius = {value: g._base_radius * zoom, units: "screen"};
+        continue;
+    }
+    const spec = g.size;
+    const field = spec && spec.field;
+    if (field) {
+        // one size per dot (map: size depends on magnitude)
+        const data = r.data_source.data;
+        const key = "_base_" + field;
+        if (data[key] === undefined) { data[key] = Float64Array.from(data[field]); }
+        const base = data[key];
+        const sizes = new Float64Array(base.length);
+        for (let i = 0; i < base.length; i++) { sizes[i] = base[i] * zoom; }
+        data[field] = sizes;
+        r.data_source.change.emit();
+    } else {
+        // the same size for every dot (scatter plot, box plot outliers)
+        if (g._base_size === undefined) {
+            g._base_size = (typeof spec === "number") ? spec : (spec ? spec.value : null);
+        }
+        if (g._base_size == null) { continue; }
+        g.size = {value: g._base_size * zoom};
+    }
 }
-const width = Math.abs(cb_obj.end - cb_obj.start);
-const zoom = Math.min(4, Math.max(1, Math.pow(full_width / width, 0.45)));
-const base = data._base_size;
-const sizes = new Float64Array(base.length);
-for (let i = 0; i < base.length; i++) { sizes[i] = base[i] * zoom; }
-data[field] = sizes;
-source.change.emit();
 """
 
 
-def grow_dots_on_zoom(plot, element):
-    from bokeh.models import CustomJS
+def make_zoom_hook(axis="x", zoom_dimensions="both", max_zoom=40):
+    """Return a HoloViews hook that makes the chart's dots grow on zoom.
 
-    x_range = plot.handles.get("x_range")
-    renderer = plot.handles.get("glyph_renderer")
-    source = plot.handles.get("source")
-    if x_range is None or renderer is None or source is None:
-        return
-    if x_range.start is None or x_range.end is None:
-        return
+    axis            -- which axis is watched to measure the zoom level
+    zoom_dimensions -- "both", or "height" to zoom only up/down
+                       (used for the box plot so category labels stay)
+    max_zoom        -- how many times you can zoom in at most
+    """
 
-    full_width = abs(x_range.end - x_range.start)
-    x_range.js_on_change(
-        "end",
-        CustomJS(
-            args=dict(renderer=renderer, source=source, full_width=full_width),
-            code=ZOOM_JS,
-        ),
-    )
+    def hook(plot, element):
+        from bokeh.models import (
+            BoxZoomTool, CustomJS, GlyphRenderer, PanTool, Range1d, WheelZoomTool,
+        )
+
+        fig = plot.state
+        rng = fig.x_range if axis == "x" else fig.y_range
+
+        for tool in fig.tools:
+            if isinstance(tool, (WheelZoomTool, BoxZoomTool, PanTool)):
+                tool.dimensions = zoom_dimensions
+
+        if rng.start is None or rng.end is None or "zoom-dots" in rng.tags:
+            return
+
+        # Zoom limits: you can't zoom out past the data or pan away from it,
+        # and you can't zoom in so far that the chart becomes empty.
+        for r in (fig.x_range, fig.y_range):
+            if isinstance(r, Range1d) and r.start is not None and r.end is not None:
+                lo, hi = sorted((r.start, r.end))
+                r.bounds = (lo, hi)
+                r.min_interval = (hi - lo) / max_zoom
+
+        dots = [
+            r for r in fig.renderers
+            if isinstance(r, GlyphRenderer)
+            and type(r.glyph).__name__ in ("Scatter", "Circle")
+        ]
+        if not dots:
+            return
+
+        # Box plot outliers are drawn as circles whose radius is a fraction of
+        # the category width (tiny). Give them a fixed on-screen radius instead.
+        for r in dots:
+            if type(r.glyph).__name__ == "Circle":
+                r.glyph.radius_units = "screen"
+                r.glyph.radius = 2
+
+        rng.tags = [*rng.tags, "zoom-dots"]   # attach only once
+        rng.js_on_change(
+            "end",
+            CustomJS(
+                args=dict(renderers=dots, full_span=abs(rng.end - rng.start)),
+                code=ZOOM_JS,
+            ),
+        )
+
+    return hook
 
 
 # ----------------------------
@@ -292,7 +351,7 @@ def create_map(year, magnitude, depth):
 
     # Dot size in pixels grows with magnitude:
     # At full-world view: M2.5 ~ 3.5 px, M5 ~ 5 px, M6 ~ 7 px, M7 ~ 10.5 px, M8.8 ~ 19.5 px
-    # (they grow up to 4x when you zoom in, see grow_dots_on_zoom).
+    # (they grow up to 4x when you zoom in, see make_zoom_hook).
     # (hvplot takes the square root of the size column, so we pass the area.)
     strength = (data["mag"] - MAG_MIN) / (MAG_MAX - MAG_MIN)
     dot_px = 3.5 + 16 * strength ** 2.5
@@ -320,7 +379,7 @@ def create_map(year, magnitude, depth):
         yaxis=None,
         **PLOT_OPTS,
     ).opts(
-        hv.opts.Points(hooks=[grow_dots_on_zoom]),
+        hv.opts.Points(hooks=[make_zoom_hook("x", max_zoom=150)]),
     ).opts(data_aspect=None, aspect=None)
 
 # ----------------------------
@@ -351,6 +410,7 @@ def create_top_locations(year, magnitude, depth):
         color=ACCENT,
         line_color=None,
         tools=["hover"],
+        default_tools=["save"],    # no zoom/pan: it would hide the names
         xlabel="",
         ylabel="Number of earthquakes",
         ylim=(0, top * 1.12),      # room for the numbers
@@ -367,12 +427,14 @@ def create_top_locations(year, magnitude, depth):
     ).opts(
         invert_axes=True,
         text_align="left",
+        default_tools=[],
         text_font_size="10pt",
         text_color=T["text"],
     )
 
     return (bars * labels).opts(
-        height=400, responsive=True, fontscale=1.05, toolbar="above"
+        height=400, responsive=True, fontscale=1.05, toolbar="above",
+        shared_axes=False,
     )
 
 
@@ -400,7 +462,10 @@ def create_scatter(year, magnitude, depth):
         ylabel="Magnitude",
         legend="top_right",
         **PLOT_OPTS,
-    ).opts(legend_opts={"title": None, "background_fill_alpha": 0.7})
+    ).opts(
+        legend_opts={"title": None, "background_fill_alpha": 0.7},
+        hooks=[make_zoom_hook("x")],   # dots grow when zooming in
+    )
 
 # ----------------------------
 # Monthly heatmap
@@ -443,6 +508,7 @@ def create_heatmap(year, magnitude, depth):
         line_color=T["card_bg"],
         line_width=2,
         tools=["hover"],
+        default_tools=["save"],    # no zoom/pan: it would hide months/years
         xlabel="",
         ylabel="",
         xrotation=45,
@@ -453,11 +519,13 @@ def create_heatmap(year, magnitude, depth):
         monthly, kdims=["month_name", "year"], vdims=["label", "text_color"]
     ).redim.values(month_name=month_order, year=year_order).opts(
         text_font_size="7pt",
+        default_tools=[],
         text_color="text_color",
     )
 
     return (heatmap * labels).opts(
-        height=340, responsive=True, fontscale=1.0, toolbar="above"
+        height=340, responsive=True, fontscale=1.0, toolbar="above",
+        shared_axes=False,
     )
 
 # ----------------------------
@@ -487,6 +555,9 @@ def create_boxplot(year, magnitude, depth):
         box_line_color=T["text"],
         whisker_color=T["text"],
         outlier_color=T["muted"],
+        # zoom only up/down so the category names stay visible,
+        # and outlier dots grow when zooming in
+        hooks=[make_zoom_hook("y", zoom_dimensions="height")],
     )
 
 # ----------------------------
@@ -580,6 +651,7 @@ CSS = CSS_VARS + """
 
 .sidebar-note { font-size: 13px; color: var(--muted); line-height: 1.5; }
 
+
 @media (max-width: 1100px) {
     .kpi-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
@@ -604,6 +676,72 @@ MAG_LEGEND = (
     + _dot(4, "M3") + _dot(6, "M5") + _dot(10, "M7") + _dot(18, "M8+")
     + "</div>"
 )
+
+# ----------------------------
+# Status badge (shows when the dashboard is working)
+# ----------------------------
+
+# Panel knows when Python is busy filtering data and redrawing charts.
+# A hidden indicator receives that busy state (pn.state.sync_busy), and a
+# small JavaScript link swaps the badge text in the browser:
+#   green "Ready"  <->  spinning "Updating charts…"
+# Everything happens in the browser, so it is fast and works for every
+# open tab independently.
+BADGE_CSS = """
+/* Status badge in the header (replaces the default busy circle) */
+.status-badge {
+    display: inline-flex; align-items: center; gap: 8px;
+    padding: 5px 12px; border-radius: 999px;
+    font-size: 13px; font-weight: 600; white-space: nowrap;
+    border: 1px solid rgba(255, 255, 255, 0.25);
+    background: rgba(255, 255, 255, 0.08); color: #ffffff;
+}
+.status-dot {
+    width: 9px; height: 9px; border-radius: 50%;
+    background: #22c55e; box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.25);
+}
+.status-badge.busy { background: rgba(37, 99, 235, 0.35); border-color: #60a5fa; }
+.status-spinner {
+    width: 12px; height: 12px; border-radius: 50%;
+    border: 2px solid rgba(255, 255, 255, 0.35); border-top-color: #ffffff;
+    animation: status-spin 0.8s linear infinite;
+}
+@keyframes status-spin { to { transform: rotate(360deg); } }
+"""
+
+READY_HTML = (
+    '<div class="status-badge">'
+    '<span class="status-dot"></span>Ready</div>'
+)
+BUSY_HTML = (
+    '<div class="status-badge busy">'
+    '<span class="status-spinner"></span>Updating charts…</div>'
+)
+
+# (a hidden checkbox: it has a True/False value that can be linked to JavaScript)
+busy_flag = pn.widgets.Checkbox(value=False, visible=False)
+pn.state.sync_busy(busy_flag)
+
+badge = pn.pane.HTML(
+    READY_HTML, margin=(0, 10), sizing_mode="fixed", width=170,
+    stylesheets=[BADGE_CSS],
+)
+
+busy_flag.jslink(
+    badge,
+    code={
+        # Panel expects HTML text in escaped form (&lt;div&gt;), so escape it
+        "value": f"target.text = source.active ? {json.dumps(html.escape(BUSY_HTML))} "
+                 f": {json.dumps(html.escape(READY_HTML))};"
+    },
+)
+
+status = pn.Row(pn.HSpacer(), busy_flag, badge, align="center")
+
+# Loading overlay on each chart uses the same blue as the dashboard
+pn.config.loading_spinner = "arc"
+pn.config.loading_color = ACCENT
+
 
 # ----------------------------
 # Dashboard layout
@@ -666,6 +804,8 @@ template = pn.template.FastListTemplate(
     main=[main],
     main_layout=None,
     main_max_width="",
+    header=[status],
+    busy_indicator=None,   # replaced by the clearer status badge
     accent_base_color=ACCENT,
     header_background=HEADER,
 )
